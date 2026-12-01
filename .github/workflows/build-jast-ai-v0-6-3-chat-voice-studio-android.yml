@@ -317,11 +317,13 @@ jobs:
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-          bash tools/voice/fetch_ava.sh
-          python -m pip install --no-cache-dir numpy==1.26.4 onnxruntime==1.20.1
-          python tools/voice/ava_reference_test_engine.py --models android/app/src/main/assets/voice_models --self-test "$GITHUB_WORKSPACE/ava-smoke" | tee "$GITHUB_WORKSPACE/JAST-AVA-model-smoke.log"
-          python tools/voice/test_termux_bridge.py
-          bash tools/voice/build_chatter_android.sh | tee "$GITHUB_WORKSPACE/JAST-Chatter-ELF-build.log"
+          bash tools/voice/fetch_ava.sh 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AVA-fetch.log"
+          python -m pip install --no-cache-dir numpy==1.26.4 onnxruntime==1.20.1 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AVA-pip.log"
+          python tools/voice/ava_reference_test_engine.py --models android/app/src/main/assets/voice_models --self-test "$GITHUB_WORKSPACE/ava-smoke" 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AVA-model-smoke.log"
+          echo "=== Termux bridge test ==="
+          python -u tools/voice/test_termux_bridge.py 2>&1 | tee "$GITHUB_WORKSPACE/JAST-Termux-bridge-test.log"
+          echo "=== Chatterbox native ARM64 build ==="
+          bash -x tools/voice/build_chatter_android.sh 2>&1 | tee "$GITHUB_WORKSPACE/JAST-Chatter-ELF-build.log"
           test -s android/app/src/main/jniLibs/arm64-v8a/libjast_chatter.so
           file android/app/src/main/jniLibs/arm64-v8a/libjast_chatter.so
 
@@ -330,6 +332,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
+          exec > >(tee "$GITHUB_WORKSPACE/JAST-AI-source-gates.log") 2>&1
+          set -x
           python3 tools/strict_100_gate.py
           python3 tools/multimodel_phase_gate.py
           python3 tools/model_folder_gate.py
@@ -422,7 +426,7 @@ jobs:
           PY
           READELF=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/bin/llvm-readelf' -print -quit)
           test -x "$READELF"
-          python3 "$PROJECT_DIR/tools/voice/elf_runtime_gate.py" --readelf "$READELF" --apk "$APK" | tee "$GITHUB_WORKSPACE/JAST-Chatter-ELF-apk.log"
+          python3 "$PROJECT_DIR/tools/voice/elf_runtime_gate.py" --readelf "$READELF" --apk "$APK" 2>&1 | tee "$GITHUB_WORKSPACE/JAST-Chatter-ELF-apk.log"
           ls -lh "$APK"
 
       - name: Prepare artifacts
@@ -461,5 +465,11 @@ jobs:
             JAST-AI-build-identity.txt
             JAST-AVA-model-smoke.log
             JAST-AI-source-fingerprint.sha256
+            JAST-AVA-fetch.log
+            JAST-AVA-pip.log
+            JAST-Termux-bridge-test.log
+            JAST-Chatter-ELF-build.log
+            JAST-Chatter-ELF-apk.log
+            JAST-AI-source-gates.log
           if-no-files-found: ignore
           retention-days: 7
