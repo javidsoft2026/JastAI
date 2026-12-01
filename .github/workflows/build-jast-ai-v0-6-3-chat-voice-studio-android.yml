@@ -1,0 +1,514 @@
+name: JAST AI 0.6.3 Voice Studio Android ARM64 Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - JAST_AI_v0_6_3_Chat_VoiceStudio_Android_Source.zip
+      - .github/workflows/build-jast-ai-v0-6-3-chat-voice-studio-android.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jast-ai-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EXPECTED_PACKAGE: javidsoft.localai
+  EXPECTED_VERSION: '0.6.3+603'
+  TARGET_NDK: '29.0.14206865'
+
+jobs:
+  build-apk:
+    name: Build JAST AI APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Select JAST AI v0.6.3 Voice Studio source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re, zipfile, hashlib
+
+          candidates = []
+          rejected = []
+
+          for p in Path('.').rglob('*.zip'):
+              if '.git' in p.parts or len(p.parts) > 4:
+                  continue
+              if p.name != 'JAST_AI_v0_6_3_Chat_VoiceStudio_Android_Source.zip':
+                  continue
+              if hashlib.sha256(p.read_bytes()).hexdigest() != '88c476e38faf226ca50409a1f6c6b95e49d9c235efa809a70f501ede9fbb1789':
+                  rejected.append((str(p), 'source SHA256 mismatch'))
+                  continue
+              try:
+                  with zipfile.ZipFile(p) as z:
+                      names = z.namelist()
+                      pubs = [n for n in names if n == 'pubspec.yaml' or n.endswith('/pubspec.yaml')]
+                      if not pubs:
+                          rejected.append((str(p), 'no pubspec.yaml'))
+                          continue
+                      pub_name = pubs[0]
+                      root = pub_name[:-len('pubspec.yaml')]
+                      pub = z.read(pub_name).decode('utf-8', errors='replace')
+                      if not re.search(r'^name:\s*jast_local_ai\s*$', pub, re.M):
+                          rejected.append((str(p), 'not JAST AI'))
+                          continue
+                      if not re.search(r'^version:\s*0\.6\.3\+603\s*$', pub, re.M):
+                          rejected.append((str(p), 'wrong version'))
+                          continue
+
+                      llm_name = root + 'lib/core/services/local_llm_service.dart'
+                      qwen_name = root + 'lib/core/services/qwen3_prompt_codec.dart'
+                      gate_name = root + 'tools/qwen3_output_gate.py'
+                      app_gradle = root + 'android/app/build.gradle.kts'
+                      required = [llm_name, qwen_name, gate_name, app_gradle, root + 'lib/core/services/tiny_ava_service.dart', root + 'test/tiny_ava_service_test.dart', root + 'lib/ui/voice/studio_screen.dart', root + 'tools/voice/build_chatter_android.sh']
+                      if not all(n in names for n in required):
+                          rejected.append((str(p), 'missing EchoFix/Android files'))
+                          continue
+
+                      llm = z.read(llm_name).decode('utf-8', errors='replace')
+                      if 'metadata: item.metadata' in llm or '.metadata' in llm:
+                          rejected.append((str(p), 'stale metadata bug'))
+                          continue
+                      if 'latestUserText: latestUserText' not in llm:
+                          rejected.append((str(p), 'missing echo guard'))
+                          continue
+
+                      m = re.search(r'(?:BuildFix|Fix)[_-]?(\d+)', p.name, re.I)
+                      fix = int(m.group(1)) if m else 0
+                      candidates.append((fix, p.name.lower(), str(p)))
+              except (zipfile.BadZipFile, OSError) as e:
+                  rejected.append((str(p), f'bad zip: {e}'))
+
+          print('=== ZIP scan ===')
+          for path, reason in rejected:
+              print(f'REJECT: {path} -> {reason}')
+          if not candidates:
+              raise SystemExit('ERROR: no valid JAST AI v0.6.3 Tiny-Ava source ZIP found.')
+
+          fix, _, source = max(candidates, key=lambda x: (x[0], x[1]))
+          label = 'v0.6.3-ChatVoiceStudio-OpenMPFix'
+          print(f'SELECTED: {source} -> {label}')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              f.write(f'SOURCE_FILE={source}\n')
+              f.write(f'BUILD_FIX={label}\n')
+          PY
+
+      - name: Extract selected source
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf selected-source
+          mkdir -p selected-source
+          unzip -q "$SOURCE_FILE" -d selected-source
+          if [[ -f selected-source/pubspec.yaml ]]; then
+            PROJECT_DIR='selected-source'
+          else
+            PROJECT_DIR="$(find selected-source -mindepth 2 -maxdepth 6 -type f -name pubspec.yaml -printf '%h\n' | head -n 1)"
+          fi
+          [[ -n "${PROJECT_DIR:-}" && -f "$PROJECT_DIR/pubspec.yaml" ]] || {
+            echo 'ERROR: Flutter project not found after extraction.'
+            exit 1
+          }
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project: $PROJECT_DIR"
+
+      - name: Set fresh build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_UTC="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          BUILD_SHA="${GITHUB_SHA:0:7}"
+          BUILD_NUMBER="$((603000 + GITHUB_RUN_NUMBER))"
+          {
+            echo "BUILD_UTC=$BUILD_UTC"
+            echo "BUILD_SHA=$BUILD_SHA"
+            echo "BUILD_NUMBER=$BUILD_NUMBER"
+          } >> "$GITHUB_ENV"
+          {
+            echo "JAST AI source : $SOURCE_FILE"
+            echo "Project dir    : $PROJECT_DIR"
+            echo "Build fix      : $BUILD_FIX"
+            echo "Run number     : $GITHUB_RUN_NUMBER"
+            echo "Git SHA        : $BUILD_SHA"
+            echo "Build UTC      : $BUILD_UTC"
+            echo "Version        : $EXPECTED_VERSION"
+          } | tee JAST-AI-build-identity.txt
+
+      - name: Verify Voice Studio source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          grep -q '^name: jast_local_ai$' pubspec.yaml
+          grep -Fxq 'version: 0.6.3+603' pubspec.yaml
+          grep -q 'applicationId = "javidsoft.localai"' android/app/build.gradle.kts
+          grep -q 'ndkVersion = "29.0.14206865"' android/app/build.gradle.kts
+          python3 tools/chat_studio_gate.py
+          test -f lib/core/services/qwen3_prompt_codec.dart
+          test -f tools/qwen3_output_gate.py
+          test -f lib/core/services/tiny_ava_service.dart
+          test -f test/tiny_ava_service_test.dart
+          if grep -Rqs 'metadata: item.metadata' lib; then
+            echo 'ERROR: stale ChatItem.metadata constructor bug.'
+            exit 1
+          fi
+          if grep -q '\.metadata' lib/core/services/local_llm_service.dart; then
+            echo 'ERROR: stale ChatItem.metadata getter.'
+            exit 1
+          fi
+          grep -q 'latestUserText: latestUserText' lib/core/services/local_llm_service.dart
+          sha256sum \
+            pubspec.yaml \
+            lib/core/services/local_llm_service.dart \
+            lib/core/services/qwen3_prompt_codec.dart \
+            lib/core/services/tiny_ava_service.dart \
+            android/app/build.gradle.kts | tee "$GITHUB_WORKSPACE/JAST-AI-source-fingerprint.sha256"
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '=== Disk before cleanup ==='
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost 2>/dev/null || true
+          sudo apt-get clean || true
+          rm -rf "$HOME/.gradle/caches/transforms-"* 2>/dev/null || true
+          echo '=== Disk after cleanup ==='
+          df -h /
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Flutter 3.44.7
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.7'
+          channel: stable
+          cache: false
+
+      - name: Select or install exact NDK 29
+        id: ndk
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK="$TARGET_NDK"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+
+          if [[ ! -d "$SDK/ndk/$NDK" ]]; then
+            echo "NDK $NDK is not preinstalled; installing it."
+            test -x "$SDKMANAGER" || {
+              echo "ERROR: sdkmanager not found: $SDKMANAGER"
+              find "$SDK/cmdline-tools" -maxdepth 4 -type f -name sdkmanager -print || true
+              exit 1
+            }
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "ndk;$NDK"
+          fi
+
+          [[ -d "$SDK/ndk/$NDK" ]] || {
+            echo "ERROR: NDK $NDK unavailable after setup."
+            exit 1
+          }
+
+          echo "sdk=$SDK" >> "$GITHUB_OUTPUT"
+          echo "version=$NDK" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK/ndk/$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK $NDK"
+          head -n 20 "$SDK/ndk/$NDK/source.properties"
+
+      - name: Remove unused NDK revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK='${{ steps.ndk.outputs.sdk }}'
+          KEEP='${{ steps.ndk.outputs.version }}'
+          for DIR in "$SDK"/ndk/*; do
+            [[ -d "$DIR" ]] || continue
+            if [[ "$(basename "$DIR")" != "$KEEP" ]]; then
+              echo "Removing unused NDK $(basename "$DIR")"
+              sudo rm -rf "$DIR"
+            fi
+          done
+          df -h /
+
+      - name: Resolve packages from clean state
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          rm -rf build android/.gradle .dart_tool
+          flutter clean
+          flutter pub get
+          test -s .dart_tool/package_config.json
+
+      - name: Normalize plugin NDK declarations
+        shell: bash
+        env:
+          TARGET_NDK_VERSION: ${{ steps.ndk.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          target = os.environ['TARGET_NDK_VERSION']
+          project = Path(os.environ['PROJECT_DIR'])
+          pub_cache = Path(os.environ.get('PUB_CACHE', str(Path.home() / '.pub-cache')))
+          candidates = [project / 'android' / 'app' / 'build.gradle.kts']
+          hosted = pub_cache / 'hosted' / 'pub.dev'
+          if hosted.exists():
+              candidates.extend(hosted.glob('*/android/build.gradle'))
+              candidates.extend(hosted.glob('*/android/build.gradle.kts'))
+
+          version_re = re.compile(r'(?<!\d)\d{2}\.\d+\.\d{5,}(?!\d)')
+          changed = []
+          for path in candidates:
+              if not path.is_file():
+                  continue
+              original = path.read_text(encoding='utf-8', errors='ignore')
+              lines = []
+              touched = False
+              for line in original.splitlines(keepends=True):
+                  if 'ndkVersion' in line:
+                      new_line = version_re.sub(target, line)
+                      touched |= new_line != line
+                      line = new_line
+                  lines.append(line)
+              if touched:
+                  path.write_text(''.join(lines), encoding='utf-8')
+                  changed.append(str(path))
+          print(f'Normalized NDK to {target} in {len(changed)} Gradle files')
+          for item in changed:
+              print('  ', item)
+          PY
+
+          echo '=== Explicit NDK declarations after normalization ==='
+          grep -RIn --include='build.gradle' --include='build.gradle.kts' 'ndkVersion' \
+            "$PROJECT_DIR/android" "${PUB_CACHE:-$HOME/.pub-cache}/hosted/pub.dev" \
+            | head -n 160 || true
+
+      - name: Set up Python for real Tiny-Ava model smoke test
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Build and verify local voice engines
+        shell: bash
+        env:
+          CHATTERBOX_COMMIT: ddca05fb69c2910b0d7b5eae420d360ed98c067b
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash tools/voice/fetch_ava.sh 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AVA-fetch.log"
+          python -m pip install --no-cache-dir numpy==1.26.4 onnxruntime==1.20.1 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AVA-pip.log"
+          python tools/voice/ava_reference_test_engine.py --models android/app/src/main/assets/voice_models --self-test "$GITHUB_WORKSPACE/ava-smoke" 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AVA-model-smoke.log"
+          echo "=== Termux bridge test ==="
+          python -u tools/voice/test_termux_bridge.py 2>&1 | tee "$GITHUB_WORKSPACE/JAST-Termux-bridge-test.log"
+          echo "=== Chatterbox native ARM64 build ==="
+          # Chatterbox's top-level CMake finds OpenMP even with GGML_OPENMP=OFF.
+          # Supply the exact NDK's ARM64 shared runtime before the ELF closure gate.
+          python3 - <<'PYCODE' 2>&1 | tee "$GITHUB_WORKSPACE/JAST-OpenMP-runtime.log"
+          import os, pathlib, subprocess, re, hashlib, shutil
+          ndk = pathlib.Path(os.environ['ANDROID_NDK_HOME']).resolve()
+          tools = ndk / 'toolchains/llvm/prebuilt'
+          bins = sorted(tools.glob('*/bin/clang'))
+          assert len(bins) == 1, f'Expected one NDK clang, got {bins}'
+          clang = bins[0]
+          readelf = clang.parent / 'llvm-readelf'
+          assert readelf.is_file(), f'Missing {readelf}'
+          def is_arm64_runtime(p):
+              if not p.is_file() or not p.resolve().is_relative_to(ndk):
+                  return False
+              r = subprocess.run([str(readelf), '-h', '-d', str(p)], capture_output=True, text=True)
+              return (r.returncode == 0 and bool(re.search(r'Machine:\s+AArch64', r.stdout))
+                      and bool(re.search(r'Class:\s+ELF64', r.stdout))
+                      and bool(re.search(r'Type:\s+DYN', r.stdout))
+                      and bool(re.search(r'\(SONAME\).*?\[libomp\.so\]', r.stdout)))
+          reported = subprocess.check_output([str(clang), '--target=aarch64-linux-android26', '--print-file-name=libomp.so'], text=True).strip()
+          preferred = pathlib.Path(reported)
+          print('NDK clang runtime:', reported, flush=True)
+          if preferred.is_absolute() and is_arm64_runtime(preferred):
+              runtime = preferred
+          else:
+              candidates = sorted({p.resolve() for p in tools.rglob('libomp.so')
+                                   if 'sysroot' not in p.parts and is_arm64_runtime(p)})
+              assert candidates, 'No valid ARM64 libomp.so in selected Android NDK'
+              hashes = {hashlib.sha256(p.read_bytes()).hexdigest() for p in candidates}
+              assert len(hashes) == 1, f'Ambiguous ARM64 OpenMP runtimes: {candidates}'
+              runtime = candidates[0]
+          dest = pathlib.Path('android/app/src/main/jniLibs/arm64-v8a/libomp.so')
+          dest.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(runtime, dest)
+          assert is_arm64_runtime(runtime) and dest.read_bytes() == runtime.read_bytes()
+          print(f'PASS {runtime} -> {dest} ({dest.stat().st_size} bytes)', flush=True)
+          print(subprocess.check_output([str(readelf), '-h', '-d', str(dest)], text=True))
+          PYCODE
+          bash -x tools/voice/build_chatter_android.sh 2>&1 | tee "$GITHUB_WORKSPACE/JAST-Chatter-ELF-build.log"
+          test -s android/app/src/main/jniLibs/arm64-v8a/libjast_chatter.so
+          file android/app/src/main/jniLibs/arm64-v8a/libjast_chatter.so
+
+      - name: Run JAST source gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          exec > >(tee "$GITHUB_WORKSPACE/JAST-AI-source-gates.log") 2>&1
+          set -x
+          python3 tools/strict_100_gate.py
+          python3 tools/multimodel_phase_gate.py
+          python3 tools/model_folder_gate.py
+          python3 tools/fast_chat_gate.py
+          python3 tools/adaptive_cpu_gate.py
+          python3 tools/qwen3_output_gate.py
+          python3 tools/dart_balance_gate.py
+          python3 tools/voice_assets_gate.py
+
+      - name: Analyze application sources
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$PROJECT_DIR"
+          flutter analyze --no-fatal-warnings --no-fatal-infos 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AI-analyze.log"
+          STATUS=${PIPESTATUS[0]}
+          exit "$STATUS"
+
+      - name: Run Flutter tests
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$PROJECT_DIR"
+          flutter test 2>&1 | tee "$GITHUB_WORKSPACE/JAST-AI-test.log"
+          STATUS=${PIPESTATUS[0]}
+          exit "$STATUS"
+
+      - name: Verify build inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          test -s .dart_tool/package_config.json
+          grep -q 'signingConfig = signingConfigs.getByName("debug")' android/app/build.gradle.kts
+          grep -Fxq 'version: 0.6.3+603' pubspec.yaml
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          test -d "$ANDROID_NDK_HOME"
+          df -h /
+
+      - name: Build fresh ARM64 release-performance APK
+        shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.caching=false
+        run: |
+          set -uo pipefail
+          cd "$PROJECT_DIR"
+          flutter build apk \
+            --release \
+            --target-platform android-arm64 \
+            --no-pub \
+            --build-name=0.6.3 \
+            --build-number="$BUILD_NUMBER" \
+            --dart-define=JAST_BUILD_FIX="$BUILD_FIX" \
+            --dart-define=JAST_BUILD_RUN="$GITHUB_RUN_NUMBER" \
+            --dart-define=JAST_BUILD_SHA="$BUILD_SHA" \
+            --dart-define=JAST_BUILD_UTC="$BUILD_UTC" \
+            2>&1 | tee "$GITHUB_WORKSPACE/JAST-AI-build.log"
+          STATUS=${PIPESTATUS[0]}
+          echo "flutter build exit code: $STATUS"
+          df -h /
+          exit "$STATUS"
+
+      - name: Verify fresh APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          AGE="$(( $(date +%s) - $(stat -c %Y "$APK") ))"
+          echo "APK age: ${AGE}s"
+          (( AGE <= 900 )) || {
+            echo 'ERROR: APK is older than 15 minutes.'
+            exit 1
+          }
+          AAPT="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -type f -name aapt -print 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$AAPT" ]]; then
+            BADGING="$($AAPT dump badging "$APK" | head -n 1)"
+            echo "$BADGING"
+            grep -q "name='$EXPECTED_PACKAGE'" <<<"$BADGING"
+            grep -q "versionName='0.6.3'" <<<"$BADGING"
+          fi
+          python3 - "$APK" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              expected = ['lib/arm64-v8a/libjast_chatter.so', 'lib/arm64-v8a/libomp.so', 'lib/arm64-v8a/libonnxruntime.so', 'assets/voice_models/tiny-ava-v2.onnx', 'assets/voice_models/g2p/g2p_encoder.onnx', 'assets/voice_models/g2p/g2p_decoder.onnx', 'assets/voice_models/lexicon_en.tsv']
+              for name in expected:
+                  assert name in z.namelist(), f'Missing APK asset: {name}'
+                  assert z.getinfo(name).file_size > 100000, f'Invalid APK asset: {name}'
+                  print('PASS', name, z.getinfo(name).file_size)
+          PY
+          READELF=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/bin/llvm-readelf' -print -quit)
+          test -x "$READELF"
+          python3 "$PROJECT_DIR/tools/voice/elf_runtime_gate.py" --readelf "$READELF" --apk "$APK" 2>&1 | tee "$GITHUB_WORKSPACE/JAST-Chatter-ELF-apk.log"
+          ls -lh "$APK"
+
+      - name: Prepare artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf out
+          mkdir -p out
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
+          OUT="out/JAST-AI-${BUILD_FIX}-Run${GITHUB_RUN_NUMBER}-${BUILD_SHA}-ARM64-Release.apk"
+          cp "$APK" "$OUT"
+          sha256sum "$OUT" > "$OUT.sha256"
+          cp JAST-AI-build-identity.txt JAST-AI-source-fingerprint.sha256 out/
+          cp JAST-AI-analyze.log JAST-AI-test.log JAST-AI-build.log JAST-AVA-model-smoke.log out/
+          cp JAST-Chatter-ELF-build.log JAST-Chatter-ELF-apk.log JAST-OpenMP-runtime.log out/
+          cp -r ava-smoke out/
+          ls -lh out/
+
+      - name: Upload JAST AI APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: JAST-AI-${{ env.BUILD_FIX }}-Run${{ github.run_number }}-${{ env.BUILD_SHA }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload full diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: JAST-AI-Build-Failure-${{ github.run_number }}
+          path: |
+            JAST-AI-analyze.log
+            JAST-AI-test.log
+            JAST-AI-build.log
+            JAST-AI-build-identity.txt
+            JAST-AVA-model-smoke.log
+            JAST-AI-source-fingerprint.sha256
+            JAST-AVA-fetch.log
+            JAST-AVA-pip.log
+            JAST-Termux-bridge-test.log
+            JAST-OpenMP-runtime.log
+            JAST-Chatter-ELF-build.log
+            JAST-Chatter-ELF-apk.log
+            JAST-AI-source-gates.log
+          if-no-files-found: ignore
+          retention-days: 7
