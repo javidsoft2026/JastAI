@@ -1,0 +1,219 @@
+name: Build JAST AI APK v0.6.4 - Voice Studio
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '**'
+      - '.github/workflows/build-jast-ai-v0-6-4-chat-voice-studio-android.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jast-ai-v064-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android-arm64:
+    name: Build and verify Android ARM64 APK
+    # The uploaded ZIP contains the Flutter project one directory below
+    # the repository root. Run all shell commands from that project root.
+    defaults:
+      run:
+        working-directory: JAST_AI_v0_6_4_Chat_VoiceStudio_Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      # The repository may contain the source ZIP rather than an already
+      # extracted Flutter project. Prepare the exact project directory first.
+      - name: Prepare Flutter project directory
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="$GITHUB_WORKSPACE/JAST_AI_v0_6_4_Chat_VoiceStudio_Android"
+          if [ ! -f "$PROJECT_DIR/pubspec.yaml" ]; then
+            echo "Flutter project folder is missing; searching repository ZIP files..."
+            python3 - <<'PYZIP'
+          import os, sys, zipfile
+          from pathlib import Path
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          expected = 'JAST_AI_v0_6_4_Chat_VoiceStudio_Android/pubspec.yaml'
+          candidates = []
+          for archive in root.rglob('*.zip'):
+              if '.git' in archive.parts:
+                  continue
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      names = set(z.namelist())
+                      matches = [n for n in names if n.replace('\\', '/').endswith('/pubspec.yaml') and 'JAST_AI_v0_6_4_Chat_VoiceStudio_Android' in n]
+                      if expected in names or matches:
+                          candidates.append(archive)
+              except (OSError, zipfile.BadZipFile):
+                  continue
+          if len(candidates) != 1:
+              print(f'Expected exactly one v0.6.4 source ZIP, found {len(candidates)}: {[str(x) for x in candidates]}', file=sys.stderr)
+              sys.exit(1)
+          archive = candidates[0]
+          print(f'Extracting source: {archive.relative_to(root)}')
+          with zipfile.ZipFile(archive) as z:
+              for info in z.infolist():
+                  target = (root / info.filename).resolve()
+                  if root.resolve() not in target.parents and target != root.resolve():
+                      raise SystemExit(f'Unsafe ZIP entry: {info.filename}')
+              z.extractall(root)
+          if not (root / expected).is_file():
+              raise SystemExit(f'Extracted archive does not contain {expected}')
+          PYZIP
+          fi
+          test -f "$PROJECT_DIR/pubspec.yaml"
+          test -d "$PROJECT_DIR/android"
+          test -d "$PROJECT_DIR/lib"
+          echo "Prepared Flutter project at: $PROJECT_DIR"
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/powershell /usr/share/swift /usr/local/lib/android/sdk/system-images || true
+          docker system prune -af --volumes || true
+          df -h /
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.7'
+          channel: stable
+          cache: false
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+
+      - name: Run source and voice gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/strict_100_gate.py
+          python3 tools/multimodel_phase_gate.py
+          python3 tools/dart_balance_gate.py
+          python3 tools/model_folder_gate.py
+          python3 tools/fast_chat_gate.py
+          python3 tools/adaptive_cpu_gate.py
+          python3 tools/voice_assets_gate.py
+          dart format lib test
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+
+      - name: Select Android NDK 29
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          TARGET='29.0.14206865'
+          test -d "$SDK/ndk/$TARGET"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$TARGET" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK/ndk/$TARGET" >> "$GITHUB_ENV"
+          TARGET_NDK="$TARGET" python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          target = os.environ['TARGET_NDK']
+          pub = Path(os.environ.get('PUB_CACHE', str(Path.home()/'.pub-cache'))) / 'hosted' / 'pub.dev'
+          paths = [Path('android/app/build.gradle.kts')]
+          paths += list(pub.glob('*/android/build.gradle')) + list(pub.glob('*/android/build.gradle.kts'))
+          rx = re.compile(r'(?<!\d)\d{2}\.\d+\.\d{5,}(?!\d)')
+          for path in paths:
+              if not path.is_file():
+                  continue
+              source = path.read_text(encoding='utf-8', errors='ignore')
+              updated = ''.join(rx.sub(target, line) if 'ndkVersion' in line else line for line in source.splitlines(keepends=True))
+              if updated != source:
+                  path.write_text(updated, encoding='utf-8')
+          PY
+
+      - name: Build Chatterbox native ARM64 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHATTERBOX_COMMIT="$(git ls-remote https://github.com/gianni-cor/chatterbox.cpp.git HEAD | awk '{print $1}')"
+          test "${#CHATTERBOX_COMMIT}" -eq 40
+          echo "Building chatterbox.cpp commit: $CHATTERBOX_COMMIT"
+          echo "CHATTERBOX_COMMIT=$CHATTERBOX_COMMIT" >> "$GITHUB_ENV"
+          chmod +x tools/voice/build_chatter_android.sh
+          tools/voice/build_chatter_android.sh
+
+      - name: Fetch and verify official Chatterbox voice samples
+        run: python3 tools/voice/fetch_chatter_voices.py
+
+      - name: Verify native runtime dependencies before APK packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/bin/llvm-readelf' -print -quit)"
+          test -x "$READELF"
+          python3 tools/voice/elf_runtime_gate.py --readelf "$READELF" --root android/app/src/main/jniLibs/arm64-v8a
+
+      - name: Build release ARM64 APK
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.caching=false
+        run: flutter build apk --release --target-platform android-arm64 --no-pub
+
+      - name: Verify APK, version and bundled voice assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK='build/app/outputs/flutter-apk/app-release.apk'
+          test -s "$APK"
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          apk = Path('build/app/outputs/flutter-apk/app-release.apk')
+          required = {
+              'assets/chatterbox_voices/01_mana_cinema.wav',
+              'assets/chatterbox_voices/02_tahami_long_ezafe.wav',
+              'assets/chatterbox_voices/03_medghalchi_epic.wav',
+              'assets/chatterbox_voices/04_yakideh_drama.wav',
+              'assets/chatterbox_voices/05_shokoofandeh_expressive.wav',
+              'assets/chatterbox_voices/06_conversational_numbers.wav',
+              'lib/arm64-v8a/libjast_chatter.so',
+          }
+          with zipfile.ZipFile(apk) as z:
+              names = set(z.namelist())
+              missing = sorted(required - names)
+              if missing:
+                  raise SystemExit('APK missing required files: ' + ', '.join(missing))
+              print('APK includes native Chatterbox runtime and all six voice samples')
+          PY
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/bin/llvm-readelf' -print -quit)"
+          python3 tools/voice/elf_runtime_gate.py --readelf "$READELF" --apk "$APK"
+          sha256sum "$APK"
+
+      - name: Upload APK and build diagnostics
+        uses: actions/upload-artifact@v6
+        with:
+          name: JAST-AI-v0.6.4-Android-ARM64-APK
+          path: |
+            JAST_AI_v0_6_4_Chat_VoiceStudio_Android/build/app/outputs/flutter-apk/app-release.apk
+            JAST_AI_v0_6_4_Chat_VoiceStudio_Android/android/app/src/main/jniLibs/arm64-v8a/libjast_chatter.so
+          if-no-files-found: error
+          retention-days: 14
